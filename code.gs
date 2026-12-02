@@ -228,7 +228,7 @@ function noteOddsApiCredits_(resp) {
     MailApp.sendEmail({ to: to, subject: 'Matt vs Sam: Odds API credits low (' + left + ' left)',
       body: 'The Odds API has ' + left + ' credits left this month (free plan: 500).\n\n' +
             'Regular game odds come free from ESPN and are not affected.\n' +
-            'College football player props cost 4 credits per game and switch off at ' + ODDS_API_FLOOR + ' credits left.\n' +
+            'College football and college basketball player props cost 4 credits per game and switch off at ' + ODDS_API_FLOOR + ' credits left.\n' +
             'Credits reset monthly; this alert re-arms after the reset.' });
     props.setProperty('ODDS_LOW_ALERT_SENT', '1');
   } catch (e) {}
@@ -1142,7 +1142,7 @@ function getLiveScores() {
 // one-sided "Milestones" row (e.g. "8+" = Over 7.5): the side priced like the
 // milestone is the Over. Pairs that don't match cleanly are skipped.
 // Verified 2026-11-23: NBA and NHL have priced props; NFL lines have no prices;
-// NCAA F / NCAA MBB have none.
+// NCAA F / NCAA MBB have none (both come from The Odds API instead).
 var PROP_BAND = [0.45, 0.55];        // fair (no-vig) Over probability allowed
 var PROP_MAX = 10;                   // props shown per game
 var PROP_PER_MARKET = 4;             // max per stat type (4 so NHL, with 3 stat types, can still reach 10)
@@ -1213,6 +1213,18 @@ var PROP_MARKETS = {
     { key: 'player_rush_yds', label: 'Rushing Yds', stat: [['rushing.YDS', 'rushing.rushingYards']] },
     { key: 'player_reception_yds', label: 'Receiving Yds', stat: [['receiving.YDS', 'receiving.receivingYards']] },
     { key: 'player_receptions', label: 'Receptions', stat: [['receiving.REC', 'receiving.receptions']] }
+  ]},
+  // NCAA MBB: ESPN has no college basketball props (0 rows, checked 2026-12-02); The Odds API does
+  // (BetOnline / FanDuel / Bovada / BetMGM). 4 credits per game opened, same guard and 6h cache as
+  // NCAA F. Books post lines for only a few players, so up to 3 stats per player.
+  // Box-score labels match the NBA (checked on a 2026-12-01 game).
+  'NCAA MBB': { sport: 'basketball', league: 'mens-college-basketball', groups: '50', source: 'oddsapi',
+                oddsKey: 'basketball_ncaab', perPlayer: 3, markets: [
+    { key: 'player_points', label: 'Points', stat: [['PTS', 'points']] },
+    { key: 'player_rebounds', label: 'Rebounds', stat: [['REB', 'rebounds', 'totalRebounds']] },
+    { key: 'player_assists', label: 'Assists', stat: [['AST', 'assists']] },
+    { key: 'player_threes', label: '3-Pointers',
+      stat: [['3PT', '3PM', 'threePointFieldGoalsMade-threePointFieldGoalsAttempted', 'threePointFieldGoalsMade']] }
   ]}
 };
 
@@ -1309,8 +1321,9 @@ function rosterTeams_(cfg, ev) {
   resps.forEach(function(r, i) {
     var j = {};
     try { j = JSON.parse(r.getContentText()); } catch (e) {}
+    // Football rosters are grouped ({position, items:[...]}); basketball rosters are a flat list.
     (j.athletes || []).forEach(function(g) {
-      (g.items || []).forEach(function(a) {
+      (g.items || [g]).forEach(function(a) {
         map['name:' + normPlayer_(a.displayName)] = { team: ev.teams[ids[i]], pos: (a.position || {}).abbreviation || '' };
       });
     });

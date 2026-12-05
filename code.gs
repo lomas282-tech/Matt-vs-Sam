@@ -136,6 +136,18 @@ function getOddsCacheSheet_() {
   return sh;
 }
 
+// Saved game lists are gzipped: a big college basketball day (106 games on 2026-12-05) is ~113K
+// characters of JSON, over the 50,000-character sheet cell limit and the 100KB cache limit.
+// Compressed it is a small fraction of that. Plain JSON (older saved rows) still reads fine.
+function packJson_(s) {
+  return 'gz:' + Utilities.base64Encode(Utilities.gzip(Utilities.newBlob(s, 'application/json')).getBytes());
+}
+function unpackJson_(s) {
+  if (!s || String(s).indexOf('gz:') !== 0) return s;
+  return Utilities.ungzip(Utilities.newBlob(Utilities.base64Decode(String(s).slice(3)), 'application/x-gzip'))
+    .getDataAsString('UTF-8');
+}
+
 function readOddsCache_(league) {
   try {
     var sh = getOddsCacheSheet_();
@@ -144,7 +156,7 @@ function readOddsCache_(league) {
     var vals = sh.getRange(2, 1, last - 1, 3).getValues();
     for (var i = 0; i < vals.length; i++) {
       if (vals[i][0] === league) {
-        return { json: vals[i][1], fetchedAt: Number(vals[i][2]) || 0, row: i + 2 };
+        return { json: unpackJson_(vals[i][1]), fetchedAt: Number(vals[i][2]) || 0, row: i + 2 };
       }
     }
   } catch (e) {}
@@ -153,14 +165,19 @@ function readOddsCache_(league) {
 
 function writeOddsCache_(league, jsonStr) {
   try {
+    var packed = packJson_(jsonStr);
+    if (packed.length > 49000) return;   // still too big for one cell: skip the backup copy
     var sh = getOddsCacheSheet_();
     var existing = readOddsCache_(league);
     var now = Date.now();
     if (existing) {
-      sh.getRange(existing.row, 2, 1, 2).setValues([[jsonStr, now]]);
+      sh.getRange(existing.row, 2, 1, 2).setValues([[packed, now]]);
     } else {
-      sh.appendRow([league, jsonStr, now]);
+      sh.appendRow([league, packed, now]);
     }
+    // Sheet writes are checked when they are flushed. Flush here so a failed write is caught
+    // here instead of erroring the whole request at the end (what broke NCAA MBB on 2026-12-05).
+    SpreadsheetApp.flush();
   } catch (e) {}
 }
 
@@ -325,7 +342,7 @@ function fetchGamesForLeague_(league, force) {
     if (!sportKey) return [];
 
     // ── Layer 1: fast in-memory script cache (fresh results only) ────────────
-    var cached = force ? null : cache.get(cacheKey);
+    var cached = force ? null : unpackJson_(cache.get(cacheKey));
     if (cached) {
       var parsed = JSON.parse(cached);
       if (Array.isArray(parsed)) return parsed;   // includes [] (off-season / no lines) so empty leagues aren't re-fetched
@@ -341,7 +358,7 @@ function fetchGamesForLeague_(league, force) {
       try { durParsedGlobal = JSON.parse(durable.json); } catch (e) { durParsedGlobal = null; }
     }
     if (!force && durParsedGlobal && durParsedGlobal.length && (Date.now() - durable.fetchedAt) < ODDS_TTL_MS) {
-      try { cache.put(cacheKey, durable.json, Math.round((ODDS_TTL_MS - (Date.now() - durable.fetchedAt)) / 1000) || 1); } catch (e) {}
+      try { cache.put(cacheKey, packJson_(durable.json), Math.round((ODDS_TTL_MS - (Date.now() - durable.fetchedAt)) / 1000) || 1); } catch (e) {}
       return durParsedGlobal;
     }
 
@@ -558,7 +575,7 @@ function fetchGamesForLeague_(league, force) {
     // ── Store in both cache layers ───────────────────────────────────────────
     var gamesJson = JSON.stringify(games);
     // 30 min for both sources, so one ESPN hiccup doesn't freeze the Odds API backup copy for hours.
-    try { cache.put(cacheKey, gamesJson, Math.round(ODDS_TTL_MS / 1000)); } catch(e) {}  // layer 1 (empty lists too)
+    try { cache.put(cacheKey, packJson_(gamesJson), Math.round(ODDS_TTL_MS / 1000)); } catch(e) {}  // layer 1 (empty lists too)
     if (games.length) writeOddsCache_(league, gamesJson);        // layer 2: durable
     // ────────────────────────────────────────────────────────────────────────
 

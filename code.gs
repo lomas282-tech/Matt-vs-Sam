@@ -174,8 +174,9 @@ function isPickOpen_(commenceTime, nowMs) {
 
 // Cached game lists are snapshots from fetch time, so re-apply the lock window
 // on every read; otherwise a 6h-old cache can still offer games that started.
-function getGamesForLeague(league) {
-  var games = fetchGamesForLeague_(league);
+// force = the app's "Refresh odds" button: skip the server's saved copy and pull ESPN (free) again.
+function getGamesForLeague(league, force) {
+  var games = fetchGamesForLeague_(league, force);
   if (!games.length || games[0].error) return games;
   var now = Date.now();
   return games.filter(function(g) { return isPickOpen_(g.commenceTime, now); })
@@ -316,7 +317,7 @@ function espnEventToOddsShape_(ev) {
            bookmakers: [{ key: 'draftkings', markets: mkts }] };
 }
 
-function fetchGamesForLeague_(league) {
+function fetchGamesForLeague_(league, force) {
   var cacheKey = 'odds_' + league.replace(/\s/g, '_');
   var cache = CacheService.getScriptCache();
   try {
@@ -324,7 +325,7 @@ function fetchGamesForLeague_(league) {
     if (!sportKey) return [];
 
     // ── Layer 1: fast in-memory script cache (fresh results only) ────────────
-    var cached = cache.get(cacheKey);
+    var cached = force ? null : cache.get(cacheKey);
     if (cached) {
       var parsed = JSON.parse(cached);
       if (Array.isArray(parsed)) return parsed;   // includes [] (off-season / no lines) so empty leagues aren't re-fetched
@@ -339,7 +340,7 @@ function fetchGamesForLeague_(league) {
     if (durable && durable.json) {
       try { durParsedGlobal = JSON.parse(durable.json); } catch (e) { durParsedGlobal = null; }
     }
-    if (durParsedGlobal && durParsedGlobal.length && (Date.now() - durable.fetchedAt) < ODDS_TTL_MS) {
+    if (!force && durParsedGlobal && durParsedGlobal.length && (Date.now() - durable.fetchedAt) < ODDS_TTL_MS) {
       try { cache.put(cacheKey, durable.json, Math.round((ODDS_TTL_MS - (Date.now() - durable.fetchedAt)) / 1000) || 1); } catch (e) {}
       return durParsedGlobal;
     }
@@ -359,8 +360,10 @@ function fetchGamesForLeague_(league) {
     // a backup for when ESPN can't be reached, and only while credits are above ODDS_API_FLOOR.
     var espnKey = getEspnSportKey(league);
     var data = (espnKey && espnKey !== 'golf') ? fetchEspnOddsEvents_(league, espnKey) : null;
-    var lastCode = 0, fromOddsApi = false;
+    var lastCode = 0;
     var creditsLeft = oddsCreditsLeft_();
+    // A Refresh tap while ESPN is down shows the saved odds instead of spending credits.
+    if (!Array.isArray(data) && force && durParsedGlobal && durParsedGlobal.length) return durParsedGlobal;
     if (!Array.isArray(data) && creditsLeft !== null && creditsLeft - 3 < ODDS_API_FLOOR) {
       lastCode = 'ESPN down; Odds API backup paused, ' + creditsLeft + ' credits left';
     } else if (!Array.isArray(data)) {
@@ -375,7 +378,7 @@ function fetchGamesForLeague_(league) {
           noteOddsApiCredits_(resp);
           lastCode = resp.getResponseCode();
           if (lastCode >= 200 && lastCode < 300) {
-            try { var d = JSON.parse(resp.getContentText()); if (Array.isArray(d)) { data = d; fromOddsApi = true; break; } } catch (e) {}
+            try { var d = JSON.parse(resp.getContentText()); if (Array.isArray(d)) { data = d; break; } } catch (e) {}
           }
         } catch (e) {}
         if (attempt === 0) Utilities.sleep(800); // brief backoff before retry
@@ -554,8 +557,8 @@ function fetchGamesForLeague_(league) {
 
     // ── Store in both cache layers ───────────────────────────────────────────
     var gamesJson = JSON.stringify(games);
-    // Paid backup results are kept 6h (cost 3 credits each); free ESPN results 30 min.
-    try { cache.put(cacheKey, gamesJson, fromOddsApi ? 21600 : Math.round(ODDS_TTL_MS / 1000)); } catch(e) {}  // layer 1 (empty lists too)
+    // 30 min for both sources, so one ESPN hiccup doesn't freeze the Odds API backup copy for hours.
+    try { cache.put(cacheKey, gamesJson, Math.round(ODDS_TTL_MS / 1000)); } catch(e) {}  // layer 1 (empty lists too)
     if (games.length) writeOddsCache_(league, gamesJson);        // layer 2: durable
     // ────────────────────────────────────────────────────────────────────────
 
@@ -1573,14 +1576,20 @@ function posGroup_(pos) {
          p === 'WR' ? 'Wide Receivers' : p === 'TE' ? 'Tight Ends' : 'Other';
 }
 
-function getPlayerProps(league, homeTeam, awayTeam, commenceTime) {
+// force = the Refresh link under the props list: skip the saved copy (costs credits for Odds API leagues).
+// Odds API leagues also return creditsLeft (last count seen, no extra call) and refreshCost.
+function getPlayerProps(league, homeTeam, awayTeam, commenceTime, force) {
   var cfg = PROP_MARKETS[league];
   if (!cfg) return { props: [], reason: 'Player props are not available for ' + league };
   if (!isPickOpen_(commenceTime)) return { props: [], reason: 'Picks are locked for this game' };
   var cache = CacheService.getScriptCache();
   var key = 'props_v2_' + Utilities.base64EncodeWebSafe(league + '|' + homeTeam + '|' + awayTeam + '|' + commenceTime);
-  var hit = cache.get(key);
-  if (hit) return JSON.parse(hit);
+  var hit = force ? null : cache.get(key);
+  if (hit) {
+    var h = JSON.parse(hit);
+    if (cfg.source === 'oddsapi') h.creditsLeft = oddsCreditsLeft_();
+    return h;
+  }
   try {
     var ev = findEspnEvent_(cfg, homeTeam, awayTeam, commenceTime);
     if (!ev) return { props: [], reason: 'Could not find this game on ESPN' };
@@ -1608,6 +1617,7 @@ function getPlayerProps(league, homeTeam, awayTeam, commenceTime) {
         p.eventId = ev.id; p.sport = cfg.sport; p.espnLeague = cfg.league;
       });
       var oout = { props: op, fetchedAt: new Date().toISOString(),
+                   creditsLeft: oddsCreditsLeft_(), refreshCost: cfg.markets.length,
                    reason: op.length ? '' : o.reason || 'No player props close to 50/50 for this game' };
       // Paid lookups that found props are kept 6h; empty/paused results are retried after 20 min.
       try { cache.put(key, JSON.stringify(oout), o.cands.length ? ODDS_API_PROP_CACHE_SEC : PROP_CACHE_SEC); } catch (e) {}
@@ -2201,12 +2211,12 @@ function doGet(e) {
   var action=e.parameter.action, result;
   if (action==='getRecentGames') result=getRecentGames();
   else if (action==='getBalance') result=getBalance();
-  else if (action==='getGamesForLeague') result=getGamesForLeague(e.parameter.league);
+  else if (action==='getGamesForLeague') result=getGamesForLeague(e.parameter.league, e.parameter.force==='1');
   else if (action==='getGamesForDate') result=getGamesForDate(e.parameter.league, e.parameter.dateStr);
   else if (action==='getLiveScores') result=getLiveScores();
   else if (action==='getPayoutPeriodStats') result=getPayoutPeriodStats();
   else if (action==='getTeamLogos') result=getTeamLogos(e.parameter.league);
-  else if (action==='getPlayerProps') result=getPlayerProps(e.parameter.league, e.parameter.home, e.parameter.away, e.parameter.commenceTime);
+  else if (action==='getPlayerProps') result=getPlayerProps(e.parameter.league, e.parameter.home, e.parameter.away, e.parameter.commenceTime, e.parameter.force==='1');
   else if (action==='getLivePropStats') result=getLivePropStats(e.parameter.rows);
   else if (action==='getGameBets') result=getGameBets(e.parameter.league, e.parameter.home, e.parameter.away, e.parameter.commenceTime);
   else result={error:'Unknown action'};

@@ -1,4 +1,4 @@
-const CACHE = 'samvsmatt-v17';
+const CACHE = 'samvsmatt-v18';
 const BASE = '/Matt-vs-Sam';
 const ASSETS = [
   BASE + '/',

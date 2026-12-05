@@ -1164,7 +1164,8 @@ async function fetchGames(force){
   document.getElementById('gamePickerList').innerHTML='<div class="picker-loading"><span class="spinner"></span> Loading all upcoming '+league+' games...</div>';
   document.getElementById('marketGroup').style.display='none';_allGames=[];_selectedGameIdx=-1;_selectedMktIdx=-1;
   try{
-    const games=await apiGet('getGamesForLeague',{league},ODDS_TIMEOUT_MS);
+    // force: "Refresh odds" also skips the server's 30-min copy (ESPN pull is free).
+    const games=await apiGet('getGamesForLeague',force?{league,force:1}:{league},ODDS_TIMEOUT_MS);
     const isError=!games||!games.length||(games[0]&&games[0].error);
     if(isError){
       // Backend couldn't get fresh odds. Show saved odds if we have any.
@@ -1196,8 +1197,16 @@ function selectGame(idx){
   selectMarket(idx,(g.options||[]).findIndex(o=>o.type===g.bestType));
 }
 
-// Player props for one game: fetched only when the pill is tapped (cached 20 min server-side).
-async function loadProps(gameIdx){
+// Player props for one game: fetched only when the pill is tapped (cached server-side: 20 min,
+// or 6h for college props that cost Odds API credits). force = the Refresh link under the list.
+// "Odds as of ... · N credits left · Refresh" line; credits and cost only for Odds API leagues.
+function propMetaHtml(r,gameIdx){
+  if(!r||!r.fetchedAt) return '';
+  return `<div class="go-odds" style="margin:2px 0 8px;color:var(--muted)">Odds as of ${esc(utcToCentralDisplay(r.fetchedAt))}`+
+    `${r.creditsLeft!=null?' · '+Number(r.creditsLeft)+' credits left':''} · `+
+    `<span class="section-action" style="cursor:pointer;font-weight:600" onclick="loadProps(${gameIdx},true)">↻ Refresh${r.refreshCost?' ('+Number(r.refreshCost)+' credits)':''}</span></div>`;
+}
+async function loadProps(gameIdx,force){
   const g=_allGames[gameIdx];if(!g)return;
   _selectedMktIdx=-1;_selectedProp=null;_props=[];
   document.querySelectorAll('.market-pill').forEach(p=>p.classList.remove('selected'));
@@ -1208,16 +1217,19 @@ async function loadProps(gameIdx){
   setPropGroupLabel('Player Props');
   list.innerHTML='<div class="picker-loading"><span class="spinner"></span> Finding balanced player props...</div>';
   try{
-    const r=await apiGet('getPlayerProps',{league:document.getElementById('addLeague').value,home:g.homeTeam,away:g.awayTeam,commenceTime:g.commenceTime},ODDS_TIMEOUT_MS);
+    const q={league:document.getElementById('addLeague').value,home:g.homeTeam,away:g.awayTeam,commenceTime:g.commenceTime};
+    if(force)q.force=1;
+    const r=await apiGet('getPlayerProps',q,ODDS_TIMEOUT_MS);
     if(_selectedGameIdx!==gameIdx)return; // user moved on
     _props=(r&&r.props)||[];
-    if(!_props.length){list.innerHTML='<div class="picker-loading">'+esc((r&&r.reason)||'No player props for this game')+'</div>';return;}
+    const meta=propMetaHtml(r,gameIdx);
+    if(!_props.length){list.innerHTML=meta+'<div class="picker-loading">'+esc((r&&r.reason)||'No player props for this game')+'</div>';return;}
     // Props arrive sorted by group (NFL: QB/RB/WR/TE; NBA: stat type): a header starts each group.
     const groups=[...new Set(_props.map(p=>p.group).filter(Boolean))];
     if(groups.length>1) document.getElementById('propFilter').innerHTML=['All',...groups].map((gname,k)=>
       `<div class="market-pill${k?'':' selected'}" onclick="filterProps(this,${k?`'${esc(gname)}'`:'null'})">${esc(gname)}</div>`).join('');
     let lastGroup=null;
-    list.innerHTML=_props.map((p,i)=>{
+    list.innerHTML=meta+_props.map((p,i)=>{
       const head=p.group&&p.group!==lastGroup?`<div class="prop-group-head" data-group="${esc(p.group)}">${esc(p.group)}</div>`:'';
       lastGroup=p.group||lastGroup;
       return `${head}

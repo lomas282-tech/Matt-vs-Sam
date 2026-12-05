@@ -267,7 +267,15 @@ function setOddsLabels(isProp){
   document.getElementById('team1').previousElementSibling.textContent=isProp?'Away team':'Team 1 (Fav)';
   document.getElementById('team2').previousElementSibling.textContent=isProp?'Home team':'Team 2 (Dog)';
 }
-function loadPropsSb(idx){
+// "Odds as of ... · N credits left · Refresh" line; credits and cost only for Odds API (college) leagues.
+function propMetaSb(r,idx){
+  if(!r||!r.fetchedAt) return '';
+  var t=new Date(r.fetchedAt).toLocaleString('en-US',{timeZone:'America/Chicago',month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});
+  return '<div class="mkt-odds" style="color:#888;margin-bottom:6px">Odds as of '+esc(t)+
+    (r.creditsLeft!=null?' · '+Number(r.creditsLeft)+' credits left':'')+
+    ' · <a href="#" onclick="loadPropsSb('+idx+',true);return false;">Refresh'+(r.refreshCost?' ('+Number(r.refreshCost)+' credits)':'')+'</a></div>';
+}
+function loadPropsSb(idx,force){
   var g=_allGames[idx]; if(!g) return;
   _sbProp=null; _sbProps=[];
   document.querySelectorAll('.market-btn').forEach(function(b){b.classList.remove('selected');});
@@ -279,10 +287,11 @@ function loadPropsSb(idx){
     .withSuccessHandler(function(r){
       if(parseInt(document.getElementById('gameSelect').value)!==idx) return; // user picked another game
       _sbProps=(r&&r.props)||[];
-      if(!_sbProps.length){box.innerHTML='<div class="info-box">'+esc((r&&(r.reason||r.error))||'No player props for this game')+'</div>';return;}
+      var meta=propMetaSb(r,idx);
+      if(!_sbProps.length){box.innerHTML=meta+'<div class="info-box">'+esc((r&&(r.reason||r.error))||'No player props for this game')+'</div>';return;}
       // Props arrive sorted by group (NFL: QB/RB/WR/TE; NBA: stat type): a header starts each group.
       var lastGroup=null;
-      box.innerHTML=_sbProps.map(function(p,i){
+      box.innerHTML=meta+_sbProps.map(function(p,i){
         var head=(p.group&&p.group!==lastGroup)?'<div style="margin:8px 0 4px;font-size:10px;font-weight:bold;text-transform:uppercase;color:#888;letter-spacing:.5px">'+esc(p.group)+'</div>':'';
         lastGroup=p.group||lastGroup;
         return head+'<div class="market-btn" id="sbprop-'+i+'" onclick="selectPropSb('+i+')" style="display:block">'+
@@ -293,7 +302,7 @@ function loadPropsSb(idx){
       }).join('');
     })
     .withFailureHandler(function(e){box.innerHTML='<div class="err-box">Player props unavailable: '+esc(e)+'</div>';})
-    .getPlayerProps(document.getElementById('league').value, g.homeTeam, g.awayTeam, g.commenceTime);
+    .getPlayerProps(document.getElementById('league').value, g.homeTeam, g.awayTeam, g.commenceTime, !!force);
 }
 function selectPropSb(i){
   var p=_sbProps[i], g=_allGames[parseInt(document.getElementById('gameSelect').value)];

@@ -77,33 +77,6 @@ function normTeam(s) {
     .replace(/\s+/g,' ').trim();
 }
 
-// Normalize international/soccer team names for matching
-function normSoccerTeam(s) {
-  return (s||'').toLowerCase()
-    .replace(/\./g,' ')        // "Dem. Rep." → "Dem  Rep"
-    .replace(/[^a-z0-9\s]/g,'')
-    .replace(/\b(fc|sc|cf)\b/g,'')
-    .replace(/\s+/g,' ').trim();
-}
-
-function soccerTeamsMatch(a, b) {
-  if (!a||!b) return false;
-  var na = normSoccerTeam(a), nb = normSoccerTeam(b);
-  if (!na||!nb) return false;
-  if (na===nb) return true;
-  if (na.indexOf(nb)>=0 || nb.indexOf(na)>=0) return true;
-  // Handle "DR Congo" vs "Congo DR" vs "Democratic Republic of Congo" vs "Dem. Rep. Congo"
-  var wa = na.split(' '), wb = nb.split(' ');
-  // If all words from the shorter name appear in the longer name
-  var sh = wa.length <= wb.length ? wa : wb;
-  var lo = wa.length <= wb.length ? nb : na;
-  if (sh.length >= 1 && sh.every(function(w){ return w.length >= 3 && lo.indexOf(w) >= 0; })) return true;
-  // Check if last word matches (e.g., "Congo" in both)
-  if (wa[wa.length-1] === wb[wb.length-1] && wa[wa.length-1].length >= 4) return true;
-  if (wa[0] === wb[0] && wa[0].length >= 4) return true;
-  return false;
-}
-
 function teamsMatch(a, b) {
   if (!a||!b) return false;
   var na = normTeam(a), nb = normTeam(b);
@@ -119,6 +92,45 @@ function teamsMatch(a, b) {
     if (sh.every(function(w){return w.length>=3&&lo.indexOf(w)>=0;})) return true;
   }
   return false;
+}
+
+// ── Whole-name team matching (score grading, live scores, edit popup) ────────
+// teamsMatch above is too loose for grading: "Alabama" matched "Alabama St", "South Florida"
+// matched "West Florida" and "ND" was found inside "Oakland" (wrong games graded, 2026-12-18 audit).
+// These helpers only accept a whole name. index.html has a copy of teamKey_ (teamKeyClient).
+// Normalized name: lower case, no accents or punctuation, "&" = "and", "State" = "St".
+function teamKey_(s) {
+  return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+    .replace(/['\u2019.]/g, '').replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, ' ')
+    .replace(/\bstate\b/g, 'st').replace(/\s+/g, ' ').trim();
+}
+
+// Every whole name ESPN gives one team: full name, name without the mascot (how the app writes
+// college teams: "Alabama Crimson"), last word (how it writes pro teams: "Wings"), school/city,
+// nickname, short name and abbreviation.
+function teamForms_(t) {
+  t = t || {};
+  var w = String(t.displayName || '').split(' '), out = [];
+  [t.displayName, w.slice(0, -1).join(' '), w[w.length - 1], t.location, t.name, t.shortDisplayName, t.abbreviation]
+    .forEach(function(s) { var k = teamKey_(s); if (k && out.indexOf(k) < 0) out.push(k); });
+  return out;
+}
+
+function teamIs_(sheetName, espnTeam) {
+  var k = teamKey_(sheetName);
+  return !!k && teamForms_(espnTeam).indexOf(k) >= 0;
+}
+
+// Pure: is the team written in a typed score ("Alabama 102-91") the favorite or the dog?
+// The whole name, or the leading words of exactly one of the two names ("Alabama" for
+// "Alabama Crimson"). Anything else (including "Alabama" in Alabama Crimson vs Alabama St) is null.
+function scoreTeamSide_(typed, fav, dog) {
+  var t = teamKey_(typed), f = teamKey_(fav), g = teamKey_(dog);
+  if (!t || !f || !g || f === g) return null;
+  if (t === f) return 'fav';
+  if (t === g) return 'dog';
+  var pf = (f + ' ').indexOf(t + ' ') === 0, pg = (g + ' ').indexOf(t + ' ') === 0;
+  return pf !== pg ? (pf ? 'fav' : 'dog') : null;
 }
 
 // ── Sheet-backed odds cache ──────────────────────────────────────────────────
@@ -597,11 +609,14 @@ function getGamesForDate(league, dateStr) {
   return all.filter(function(g){ return g.gameDate === dateStr; });
 }
 
+// Edit popup preview. d.favorite / d.dog are the two TEAMS from the Game column ("fav vs dog");
+// d.favoritePicker is who took the favorite (or the Over).
 function resolveScore(d) {
   try {
-    var nums=d.scoreStr.match(/\d+/g);
-    if (!nums||nums.length<2) return null;
-    var s1=parseInt(nums[0]),s2=parseInt(nums[1]),line=parseFloat(d.line);
+    // The first "N-M" is the score, so names with digits or "&" ("76ers", "Texas A&M") still parse.
+    var sm=String(d.scoreStr||'').match(/^(.*?)(\d+)\s*-\s*(\d+)/);
+    if (!sm) return null;
+    var s1=parseInt(sm[2]),s2=parseInt(sm[3]),line=parseFloat(d.line);
 
     // ─── O/U TOTAL BETS ─────────────────────────────────────────────────────
     // If isTotal flag is passed, compare combined score to the line
@@ -616,17 +631,11 @@ function resolveScore(d) {
     }
     // ─────────────────────────────────────────────────────────────────────────
 
-    var favName=(d.favorite||'').toLowerCase();
-    var m=d.scoreStr.toLowerCase().match(/^([a-z\s]+?)\s*(\d+)/);
-    var favScore,dogScore;
-    if (m){
-      var ft=m[1].trim(),matchesFav=favName.split(' ').some(function(w){return w.length>3&&ft.indexOf(w)>=0;});
-      favScore=matchesFav?s1:s2;
-      dogScore=matchesFav?s2:s1;
-    }else{
-      favScore=Math.max(s1,s2);
-      dogScore=Math.min(s1,s2);
-    }
+    // The team written before the score says whose score comes first. If it isn't clearly the
+    // favorite or the dog, return null so the popup leaves the Winner alone instead of guessing.
+    var side=scoreTeamSide_(sm[1], d.favorite, d.dog);
+    if (!side) return null;
+    var favScore=side==='fav'?s1:s2, dogScore=side==='fav'?s2:s1;
     var margin=favScore-dogScore;
     // Push detection: if margin exactly equals line, it's a push (split)
     if (margin === line) {
@@ -889,6 +898,25 @@ function markAllPaid() {
   Logger.log('Marked '+n+' rows as paid.');
 }
 
+var GAME_MATCH_MS = 30 * 60 * 1000;   // a bet's saved start time must be within this of ESPN's
+
+// The one ESPN game for a bet: both teams match by whole name (teamIs_) and, when the bet has a
+// start time, ESPN's start is within GAME_MATCH_MS. favHome = the favorite (first team) is home.
+// Returns {ev, home, away, favHome}, or {many:true} / {many:false} when there isn't exactly one.
+function findGameForBet_(events, favTeam, dogTeam, commenceTime) {
+  var start = commenceTime ? new Date(commenceTime).getTime() : NaN, hits = [];
+  (events || []).forEach(function(ev) {
+    var comp = (ev.competitions || [])[0] || {}, home = null, away = null;
+    (comp.competitors || []).forEach(function(c) { if (c.homeAway === 'home') home = c; else away = c; });
+    if (!home || !away) return;
+    if (!isNaN(start) && Math.abs(new Date(ev.date).getTime() - start) > GAME_MATCH_MS) return;
+    var favHome = teamIs_(favTeam, home.team) && teamIs_(dogTeam, away.team);
+    var favAway = teamIs_(favTeam, away.team) && teamIs_(dogTeam, home.team);
+    if (favHome !== favAway) hits.push({ ev: ev, home: home, away: away, favHome: favHome });
+  });
+  return hits.length === 1 ? hits[0] : { many: hits.length > 1 };
+}
+
 function autoUpdateScores() {
   var sheet=SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Game List');
   var lastRow=sheet.getLastRow();
@@ -973,105 +1001,65 @@ function autoUpdateScores() {
         var parts=row.game.split(' vs '); if (parts.length<2) return;
         var favTeam=parts[0].trim(), dogTeam=parts[1].trim();
 
-        for (var ei=0;ei<uniqueEvents.length;ei++){
-          var ev=uniqueEvents[ei];
-          if (!((ev.status||{}).type||{}).completed) continue;
-          var comp=(ev.competitions||[])[0]; if (!comp) continue;
-          var comps=comp.competitors||[]; if (comps.length<2) continue;
-          var homeC=null,awayC=null;
-          for (var ci=0;ci<comps.length;ci++){
-            if(comps[ci].homeAway==='home')homeC=comps[ci];else awayC=comps[ci];
+        // Exactly one ESPN game must match both teams by whole name and start within GAME_MATCH_MS of
+        // the saved start time. No match or several: leave the row pending for hand grading, never guess.
+        var hit = findGameForBet_(uniqueEvents, favTeam, dogTeam, row.commenceTime);
+        if (!hit.ev) {
+          if (!row.commenceTime || new Date(row.commenceTime).getTime() < Date.now()) {
+            errors.push('Row ' + row.rowNum + ' (' + row.game + '): ' + (hit.many ? 'more than one ESPN game matches'
+              : 'no ESPN game matches both team names and the start time') + ' - grade by hand');
           }
-          if (!homeC||!awayC) continue;
-
-          var hS=(homeC.team||{}).shortDisplayName||'',aS=(awayC.team||{}).shortDisplayName||'';
-          var hF=(homeC.team||{}).displayName||'',aF=(awayC.team||{}).displayName||'';
-          var hA=(homeC.team||{}).abbreviation||'',aA=(awayC.team||{}).abbreviation||'';
-
-          var fH, fA2, dH, dA2;
-          if (isSoccer) {
-            // Use soccer-specific matching for international teams
-            fH=soccerTeamsMatch(favTeam,hS)||soccerTeamsMatch(favTeam,hF)||soccerTeamsMatch(favTeam,hA);
-            fA2=soccerTeamsMatch(favTeam,aS)||soccerTeamsMatch(favTeam,aF)||soccerTeamsMatch(favTeam,aA);
-            dH=soccerTeamsMatch(dogTeam,hS)||soccerTeamsMatch(dogTeam,hF)||soccerTeamsMatch(dogTeam,hA);
-            dA2=soccerTeamsMatch(dogTeam,aS)||soccerTeamsMatch(dogTeam,aF)||soccerTeamsMatch(dogTeam,aA);
-            // Fallback: try matching against event name (e.g., "Austria vs Jordan")
-            if (!((fH&&dA2)||(fA2&&dH))) {
-              var evName = (ev.name || '').toLowerCase();
-              var favLower = favTeam.toLowerCase(), dogLower = dogTeam.toLowerCase();
-              if (evName.indexOf(favLower) >= 0 && evName.indexOf(dogLower) >= 0) {
-                // Determine home/away from event name or competitors
-                fH = soccerTeamsMatch(favTeam, hF) || soccerTeamsMatch(favTeam, hS) || evName.indexOf(favLower) > evName.indexOf(dogLower);
-                fA2 = !fH;
-                dH = !fH;
-                dA2 = fH;
-              }
-            }
-          } else {
-            fH=teamsMatch(favTeam,hS)||teamsMatch(favTeam,hF)||teamsMatch(favTeam,hA);
-            fA2=teamsMatch(favTeam,aS)||teamsMatch(favTeam,aF)||teamsMatch(favTeam,aA);
-            dH=teamsMatch(dogTeam,hS)||teamsMatch(dogTeam,hF)||teamsMatch(dogTeam,hA);
-            dA2=teamsMatch(dogTeam,aS)||teamsMatch(dogTeam,aF)||teamsMatch(dogTeam,aA);
-          }
-          if (!((fH&&dA2)||(fA2&&dH))) continue;
-
-          // For series games: verify this ESPN event matches our commenceTime
-          // This prevents Game 1 result from being applied to Game 2
-          if (row.commenceTime && ev.date) {
-            var evTime = new Date(ev.date).getTime();
-            var rowTime = new Date(row.commenceTime).getTime();
-            // Allow up to 4 hour tolerance for soccer (timezone differences + delays)
-            var tolerance = isSoccer ? 4 * 60 * 60 * 1000 : 2 * 60 * 60 * 1000;
-            if (Math.abs(evTime - rowTime) > tolerance) continue;
-          }
-
-          var hScore=parseInt(homeC.score)||0,aScore=parseInt(awayC.score)||0;
-          var favPicker=sheet.getRange(row.rowNum,6).getValue();
-          var winner, amt, scoreStr;
-
-          if (isTotal) {
-            // ─── O/U TOTAL: compare combined score to the line ─────────────────
-            var totalScored = hScore + aScore;
-            scoreStr = favTeam + ' ' + (fH?hScore:aScore) + '-' + (fH?aScore:hScore) + ' (Total: ' + totalScored + ')';
-            if (totalScored === row.line) {
-              winner = 'Split';
-              amt = 0;
-            } else {
-              var overHits = totalScored > row.line;
-              // favPicker = whoever picked Over
-              winner = overHits ? favPicker : (favPicker==='Matt'?'Sam':'Matt');
-              amt = BET_AMOUNT;
-            }
-          } else {
-            // ─── SPREAD: original logic ────────────────────────────────────────
-            var favScore=fH?hScore:aScore, dogScore=fH?aScore:hScore;
-            var margin = favScore - dogScore;
-
-            // Push detection: margin exactly equals line
-            if (margin === row.line) {
-              winner = 'Split';
-              amt = 0;
-            } else {
-              var favCovered = margin > row.line;
-              winner = favCovered ? favPicker : (favPicker==='Matt'?'Sam':'Matt');
-              amt = BET_AMOUNT;
-            }
-
-            // Score display: team that covered the spread is listed first
-            if (margin === row.line) {
-              scoreStr = favTeam + ' ' + favScore + '-' + dogScore;
-            } else if (margin > row.line) {
-              scoreStr = favTeam + ' ' + favScore + '-' + dogScore;
-            } else {
-              scoreStr = dogTeam + ' ' + dogScore + '-' + favScore;
-            }
-          }
-
-          sheet.getRange(row.rowNum,7).setValue(scoreStr);
-          sheet.getRange(row.rowNum,8).setValue(winner);
-          sheet.getRange(row.rowNum,9).setValue(amt);
-          updated++; break;
+          return;
         }
+        if (!((hit.ev.status||{}).type||{}).completed) return;
+        var fH = hit.favHome;   // the favorite's side is the team it matched (never assumed home)
+
+        var hScore=parseInt(hit.home.score)||0,aScore=parseInt(hit.away.score)||0;
+        var favPicker=sheet.getRange(row.rowNum,6).getValue();
+        var winner, amt, scoreStr;
+
+        if (isTotal) {
+          // ─── O/U TOTAL: compare combined score to the line ─────────────────
+          var totalScored = hScore + aScore;
+          scoreStr = favTeam + ' ' + (fH?hScore:aScore) + '-' + (fH?aScore:hScore) + ' (Total: ' + totalScored + ')';
+          if (totalScored === row.line) {
+            winner = 'Split';
+            amt = 0;
+          } else {
+            var overHits = totalScored > row.line;
+            // favPicker = whoever picked Over
+            winner = overHits ? favPicker : (favPicker==='Matt'?'Sam':'Matt');
+            amt = BET_AMOUNT;
+          }
+        } else {
+          // ─── SPREAD: original logic ────────────────────────────────────────
+          var favScore=fH?hScore:aScore, dogScore=fH?aScore:hScore;
+          var margin = favScore - dogScore;
+
+          // Push detection: margin exactly equals line
+          if (margin === row.line) {
+            winner = 'Split';
+            amt = 0;
+          } else {
+            var favCovered = margin > row.line;
+            winner = favCovered ? favPicker : (favPicker==='Matt'?'Sam':'Matt');
+            amt = BET_AMOUNT;
+          }
+
+          // Score display: team that covered the spread is listed first
+          if (margin === row.line) {
+            scoreStr = favTeam + ' ' + favScore + '-' + dogScore;
+          } else if (margin > row.line) {
+            scoreStr = favTeam + ' ' + favScore + '-' + dogScore;
+          } else {
+            scoreStr = dogTeam + ' ' + dogScore + '-' + favScore;
+          }
+        }
+
+        sheet.getRange(row.rowNum,7).setValue(scoreStr);
+        sheet.getRange(row.rowNum,8).setValue(winner);
+        sheet.getRange(row.rowNum,9).setValue(amt);
+        updated++;
       });
     } catch(e){errors.push(grp.league+' '+grp.dateStr+': '+e.toString());}
   });
@@ -1090,6 +1078,11 @@ function getLiveScores() {
 
   var todayStr = Utilities.formatDate(new Date(), 'America/Chicago', 'yyyyMMdd');
   var liveGames = [];
+  // Sheet league for each scoreboard, so the app only matches a bet against games in its own league.
+  var leagueOf = {};
+  ['NCAA MBB', 'NBA', 'NFL', 'NCAA F', 'NHL', 'MLB', 'Premier League', 'Champions League'].forEach(function(l) {
+    leagueOf[getEspnSportKey(l)] = l;
+  });
 
   sportKeys.forEach(function(sportKey) {
     try {
@@ -1147,7 +1140,12 @@ function getLiveScores() {
           clock:       ev.status.displayClock || '',
           period:      ev.status.period || 0,
           detail:      status.detail || '',
-          tv:          nationalNames.join(' / ')
+          tv:          nationalNames.join(' / '),
+          // For matching in the app: league, ESPN start time and each team's whole names (teamForms_).
+          league:      leagueOf[sportKey] || '',
+          start:       ev.date || '',
+          homeForms:   teamForms_(homeC.team),
+          awayForms:   teamForms_(awayC.team)
         });
       });
     } catch(e) {}
@@ -1227,8 +1225,10 @@ var PROP_MARKETS = {
   // NCAA F: no free source has college props (ESPN 0 rows, Kalshi none; checked 2026-11-23), so
   // these come from The Odds API (FanDuel/Bovada). Costs 1 credit per market returned per game
   // opened, so it is guarded by ODDS_API_FLOOR. College box scores use the NFL section labels.
+  // core: QB passing yards are picked first, so a QB's one slot (perPlayer 1) goes to passing
+  // yards rather than his rushing line (Matt, 2026-12-18). Still only when 45-55%.
   'NCAA F': { sport: 'football', league: 'college-football', groups: '80', source: 'oddsapi',
-              oddsKey: 'americanfootball_ncaaf', markets: [
+              oddsKey: 'americanfootball_ncaaf', core: ['Passing Yds'], markets: [
     { key: 'player_pass_yds', label: 'Passing Yds', stat: [['passing.YDS', 'passing.passingYards']] },
     { key: 'player_rush_yds', label: 'Rushing Yds', stat: [['rushing.YDS', 'rushing.rushingYards']] },
     { key: 'player_reception_yds', label: 'Receiving Yds', stat: [['receiving.YDS', 'receiving.receivingYards']] },
@@ -1258,9 +1258,9 @@ function headerVal_(resp, name) {
   return null;
 }
 
-// Pure: Odds API per-event odds -> O/U candidates. Each player+stat takes its line from the
-// first book in ODDS_API_BOOKS order that has both sides at a .5 line. Players are keyed by
-// name (no ESPN id). Popularity = number of book+stat listings for the player.
+// Pure: Odds API per-event odds -> O/U candidates. Each player+stat takes the .5 line (both
+// sides priced) closest to 50/50 across all books; on a tie the earlier book in ODDS_API_BOOKS
+// order wins. Players are keyed by name (no ESPN id). Popularity = number of book+stat listings.
 function oddsApiPropCandidates_(data, markets) {
   var rank = function(k) { var i = ODDS_API_BOOKS.indexOf(k); return i < 0 ? 99 : i; };
   var books = ((data || {}).bookmakers || []).slice().sort(function(a, b) { return rank(a.key) - rank(b.key); });
@@ -1274,7 +1274,7 @@ function oddsApiPropCandidates_(data, markets) {
       });
     });
   });
-  var out = [], done = {};
+  var best = {}, order = [];
   markets.forEach(function(mk) {
     books.forEach(function(b) {
       var m = (b.markets || []).filter(function(x) { return x.key === mk.key; })[0];
@@ -1287,19 +1287,21 @@ function oddsApiPropCandidates_(data, markets) {
         var ov = pairs[k].Over, un = pairs[k].Under;
         if (!ov || !un) return;
         var id = 'name:' + normPlayer_(ov.description), line = Number(ov.point);
-        if (done[id + '|' + mk.key] || line % 1 !== 0.5) return;
-        done[id + '|' + mk.key] = 1;
-        var pO = impliedProb_(ov.price), pU = impliedProb_(un.price);
-        out.push({
+        if (line % 1 !== 0.5) return;
+        var pO = impliedProb_(ov.price), pU = impliedProb_(un.price), fair = pO / (pO + pU);
+        var key = id + '|' + mk.key, cur = best[key];
+        if (cur && Math.abs(cur.fairOver - 0.5) <= Math.abs(fair - 0.5)) return;   // keep the more even line
+        if (!cur) order.push(key);
+        best[key] = {
           athleteId: id, player: ov.description, market: mk.label, stat: mk.stat, line: line,
           overOdds: Number(ov.price), underOdds: Number(un.price),
-          impliedOver: pO, impliedUnder: pU, fairOver: pO / (pO + pU),
+          impliedOver: pO, impliedUnder: pU, fairOver: fair,
           updated: m.last_update || '', pop: pop[id] || 0, book: b.title || b.key
-        });
+        };
       });
     });
   });
-  return out;
+  return order.map(function(k) { return best[k]; });
 }
 
 function getOddsApiProps_(cfg, homeTeam, awayTeam, commenceTime) {

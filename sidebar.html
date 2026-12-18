@@ -118,6 +118,7 @@ button{width:100%;padding:8px;border:none;border-radius:6px;font-size:13px;font-
     <input type="hidden" id="erow">
     <input type="hidden" id="eline">
     <input type="hidden" id="efav">
+    <input type="hidden" id="edog">
     <input type="hidden" id="epicker">
     <div style="display:flex;gap:6px;margin-top:8px">
       <button class="btn-green" onclick="saveUpdate()" style="flex:2">&#x1F4BE; Save</button>
@@ -455,12 +456,16 @@ function openEdit(g){
   document.getElementById('epaid').checked=g.paidOut;
   document.getElementById('erow').value=g.row;
   document.getElementById('eline').value=g.line;
-  document.getElementById('efav').value=g.favorite;
+  // efav / edog = the two teams in the Game column ("fav vs dog"); epicker = who took the favorite.
+  var teams=String(g.game||'').split(' vs ');
+  document.getElementById('efav').value=(teams[0]||'').trim();
+  document.getElementById('edog').value=(teams[1]||'').trim();
   document.getElementById('epicker').value=g.favorite;
   document.getElementById('eprev').innerHTML='';
   document.getElementById('edit-st').className='status';
   document.getElementById('epanel').scrollIntoView({behavior:'smooth'});
-  if(g.finalScore) prevWinner();
+  // No preview on open: it used to overwrite the saved Winner just from opening the row.
+  // prevWinner runs only when the score is edited (oninput on escore).
 }
 
 function closeEdit(){document.getElementById('epanel').style.display='none';}
@@ -468,7 +473,7 @@ function closeEdit(){document.getElementById('epanel').style.display='none';}
 function prevWinner(){
   var score=document.getElementById('escore').value.trim();
   var line=parseFloat(document.getElementById('eline').value);
-  var fav=document.getElementById('efav').value,picker=document.getElementById('epicker').value;
+  var fav=document.getElementById('efav').value,dog=document.getElementById('edog').value,picker=document.getElementById('epicker').value;
   var el=document.getElementById('eprev');
   if(!score||!line){el.innerHTML='';return;}
   // Detect O/U bet from the edit meta (odds field contains "O/U")
@@ -492,7 +497,7 @@ function prevWinner(){
       document.getElementById('ewinner').value=r.winner;
     })
     .withFailureHandler(function(){el.innerHTML='';})
-    .resolveScore({scoreStr:score,favorite:fav,line:line,favoritePicker:picker,isTotal:isTotal});
+    .resolveScore({scoreStr:score,favorite:fav,dog:dog,line:line,favoritePicker:picker,isTotal:isTotal});
 }
 
 function saveUpdate(){

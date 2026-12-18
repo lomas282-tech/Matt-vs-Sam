@@ -488,7 +488,7 @@ body{background:radial-gradient(900px 520px at -15% -10%,rgba(255,51,68,0.18),tr
         <div class="form-group" style="margin:0"><label class="form-label">Amt Won ($)</label><input type="number" class="form-input" id="editAmt" placeholder="5"></div>
       </div>
       <div class="checkbox-row" onclick="togglePaid()"><div class="checkbox-box" id="paidBox"></div><div class="checkbox-label">Marked as paid out</div></div>
-      <input type="hidden" id="editRow"><input type="hidden" id="editLine"><input type="hidden" id="editFav">
+      <input type="hidden" id="editRow"><input type="hidden" id="editLine"><input type="hidden" id="editFav"><input type="hidden" id="editGame">
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:16px">
         <button class="btn btn-secondary" onclick="closeEdit()">Cancel</button>
         <button class="btn btn-primary" onclick="saveEdit()">Save</button>
@@ -689,9 +689,16 @@ async function loadLiveScores(){
 let _fullRefreshTimer=null;
 
 // ─── TEAM MATCHING ────────────────────────────────────────────────────────────
-// FIX: Much stronger matching to handle ESPN's abbreviated names like
-// "Wichita St" vs "Wichita State", "St John's" vs "St. John's", etc.
-// Mirrors the server-side teamsMatch() logic from Code.gs.
+// Live scores use whole names only (teamKeyClient below), same as score grading in Code.gs.
+// The loose teamMatchClient is only used to pick team logos.
+
+// Same as teamKey_ in Code.gs: lower case, no accents or punctuation, "&" = "and", "State" = "St".
+function teamKeyClient(s){
+  return String(s||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase()
+    .replace(/['\u2019.]/g,'').replace(/&/g,' and ').replace(/[^a-z0-9]+/g,' ')
+    .replace(/\bstate\b/g,'st').replace(/\s+/g,' ').trim();
+}
+
 
 function normClient(s){
   return (s||'').toLowerCase()
@@ -773,33 +780,37 @@ function buildLiveMap(liveGames,pendingGames){
     const isTotal=(pg.odds||'').toString().startsWith('O/U');
     const parts=(pg.game||'').split(' vs ');
     if(parts.length<2) return;
-    const favTeam=parts[0].trim(), dogTeam=parts[1].trim();
+    const fav=teamKeyClient(parts[0]), dog=teamKeyClient(parts[1]);
+    const start=pg.commenceTime?new Date(pg.commenceTime).getTime():NaN;
+    // Same league, both teams by whole name, start within 30 min of the bet's (keep equal to
+    // GAME_MATCH_MS in Code.gs). A live score shows only when exactly one game fits; with none or
+    // several it shows nothing rather than guess.
+    const hits=[];
     for(const lg of liveGames){
-      const fMatchHome=teamMatchClient(favTeam,lg.homeTeam)||teamMatchClient(favTeam,lg.homeDisplay)||teamMatchClient(favTeam,lg.homeAbbr);
-      const fMatchAway=teamMatchClient(favTeam,lg.awayTeam)||teamMatchClient(favTeam,lg.awayDisplay)||teamMatchClient(favTeam,lg.awayAbbr);
-      const dMatchHome=teamMatchClient(dogTeam,lg.homeTeam)||teamMatchClient(dogTeam,lg.homeDisplay)||teamMatchClient(dogTeam,lg.homeAbbr);
-      const dMatchAway=teamMatchClient(dogTeam,lg.awayTeam)||teamMatchClient(dogTeam,lg.awayDisplay)||teamMatchClient(dogTeam,lg.awayAbbr);
-      if(!((fMatchHome&&dMatchAway)||(fMatchAway&&dMatchHome))) continue;
-      const homeScore=parseInt(lg.homeScore)||0, awayScore=parseInt(lg.awayScore)||0;
-      const line=parseFloat(pg.line)||0;
-
-      let favCovering;
-      if(isTotal){
-        // For O/U: "favCovering" means the Over is winning (combined score > line)
-        favCovering=(homeScore+awayScore)>line;
-      } else {
-        let favScore, dogScore;
-        if(fMatchHome){favScore=homeScore;dogScore=awayScore;}
-        else{favScore=awayScore;dogScore=homeScore;}
-        favCovering=(favScore-dogScore)>line;
-      }
-      map[pg.game]={
-        favCovering,
-        clock:lg.clock,period:lg.period,detail:lg.detail,
-        scoreDisplay:lg.awayTeam+' '+lg.awayScore+' — '+lg.homeTeam+' '+lg.homeScore
-      };
-      break;
+      if(lg.league!==pg.league) continue;
+      if(!isNaN(start)&&Math.abs(new Date(lg.start).getTime()-start)>30*60*1000) continue;
+      const hf=(lg.homeForms||[]).includes(fav)&&(lg.awayForms||[]).includes(dog);
+      const af=(lg.awayForms||[]).includes(fav)&&(lg.homeForms||[]).includes(dog);
+      if(hf!==af) hits.push({lg,favHome:hf});
     }
+    if(hits.length!==1) return;
+    const {lg,favHome}=hits[0];
+    const homeScore=parseInt(lg.homeScore)||0, awayScore=parseInt(lg.awayScore)||0;
+    const line=parseFloat(pg.line)||0;
+
+    let favCovering;
+    if(isTotal){
+      // For O/U: "favCovering" means the Over is winning (combined score > line)
+      favCovering=(homeScore+awayScore)>line;
+    } else {
+      const favScore=favHome?homeScore:awayScore, dogScore=favHome?awayScore:homeScore;
+      favCovering=(favScore-dogScore)>line;
+    }
+    map[pg.game]={
+      favCovering,
+      clock:lg.clock,period:lg.period,detail:lg.detail,
+      scoreDisplay:lg.awayTeam+' '+lg.awayScore+' — '+lg.homeTeam+' '+lg.homeScore
+    };
   });
   return map;
 }
@@ -1396,8 +1407,10 @@ function openEdit(g){
   document.getElementById('editTitle').textContent=g.game;document.getElementById('editMeta').textContent=`${g.date} · ${g.league} · Line: ${g.line||'—'} · Odds: ${g.odds||'—'} · Fav: ${g.favorite}`;
   document.getElementById('editScore').value=g.finalScore||'';document.getElementById('editWinner').value=g.winner||'';document.getElementById('editAmt').value=g.amtWon||'';
   document.getElementById('editRow').value=g.row;document.getElementById('editLine').value=g.line||'';document.getElementById('editFav').value=g.favorite||'';
+  document.getElementById('editGame').value=g.game||'';
+  // No preview on open: it used to overwrite the saved Winner just from opening the row.
+  // previewWinner runs only when the score is edited (oninput on editScore).
   _paidChecked=g.paidOut||false;updatePaidBox();document.getElementById('winnerPreview').style.display='none';document.getElementById('editModal').classList.add('open');
-  if(g.finalScore)previewWinner();
 }
 function closeEdit(){document.getElementById('editModal').classList.remove('open');}
 function closeEditIfOutside(e){if(e.target===document.getElementById('editModal'))closeEdit();}
@@ -1412,7 +1425,9 @@ async function previewWinner(){
   const isTotal=metaText.indexOf('O/U')>=0;
   if(/PROP|GAME/.test(metaText)){prev.style.display='none';return;} // props are graded from the box score, not a team score
   try{
-    const r=await apiPost('resolveScore',{scoreStr:score,favorite:fav,line,favoritePicker:fav,isTotal:isTotal});
+    // favorite / dog = the two teams in the Game column ("fav vs dog"); fav here is who took the favorite.
+    const teams=(document.getElementById('editGame').value||'').split(' vs ');
+    const r=await apiPost('resolveScore',{scoreStr:score,favorite:(teams[0]||'').trim(),dog:(teams[1]||'').trim(),line,favoritePicker:fav,isTotal:isTotal});
     if(!r){prev.style.display='none';return;}
     prev.style.display='block';
     if(r.isPush){
